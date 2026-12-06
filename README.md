@@ -26,7 +26,7 @@ my latest Dexcom glucose reading, including the glucose value,
 trend arrow, and reading timestamp.
 
 <p align="center">
-  <img src="docs/images/skylight-cgm-display.webp"
+  <img src="docs/images/bgskylight-cropped.jpg"
        alt="Dexcom glucose reading displayed on a Skylight Calendar"
        width="400">
 </p>
