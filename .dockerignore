@@ -1,0 +1,19 @@
+
+# Exclude everything by default.
+**
+
+# Include only Docker build requirements.
+!Dockerfile
+!.dockerignore
+!requirements.txt
+
+# Production application files.
+!api_clients.py
+!calendar_manager.py
+!config_loader.py
+!credentials.py
+!glucose_provider.py
+!healthcheck.py
+!observability.py
+!shutdown.py
+!main.py
