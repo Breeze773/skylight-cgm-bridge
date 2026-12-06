@@ -1,0 +1,21 @@
+{
+  "timezone": "America/Chicago",
+  "poll_interval_seconds": 60,
+  "dexcom": {
+    "region": "us",
+    "stale_after_minutes": 10
+  },
+  "skylight": {
+    "frame_id": "YOUR_FRAME_ID",
+    "category_ids": ["YOUR_CATEGORY_ID"],
+    "event_title_prefix": "BG",
+    "managed_since": "YYYY-MM-DD"
+  },
+  "retry": {
+    "initial_seconds": 60,
+    "maximum_seconds": 900,
+    "auth_seconds": 300,
+    "rate_limit_seconds": 300,
+    "skylight_timeout_seconds": 30
+  }
+}
