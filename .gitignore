@@ -1,0 +1,12 @@
+.venv/
+.idea/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local configuration and credentials
+config.json
+.env
+secrets/
+*.log
+config.*.local.json
