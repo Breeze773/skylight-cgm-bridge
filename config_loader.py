@@ -65,6 +65,213 @@ def require_positive_number(section, key, parent=""):
     return value
 
 
+
+def validate_color_coding(skylight, default_category_ids):
+    """Validate optional glucose color-coding configuration."""
+
+    parent = "skylight.color_coding"
+
+    # Preserve backward compatibility.
+    if "color_coding" not in skylight:
+        return
+
+    color_coding = skylight["color_coding"]
+
+    if not isinstance(color_coding, dict):
+        raise ConfigError(
+            f"{parent} must be a JSON object."
+        )
+
+    enabled = require(
+        color_coding,
+        "enabled",
+        parent
+    )
+
+    if not isinstance(enabled, bool):
+        raise ConfigError(
+            f"{parent}.enabled must be a boolean."
+        )
+
+    # Disabled color coding requires no additional settings.
+    # Disabled color coding does not require thresholds.
+    # Retained category mappings still support event recovery.
+    if not enabled and "category_ids" not in color_coding:
+        return
+
+    if enabled:
+        low_threshold = require_positive_number(
+            color_coding,
+            "low_threshold",
+            parent
+        )
+
+        high_threshold = require_positive_number(
+            color_coding,
+            "high_threshold",
+            parent
+        )
+
+        if low_threshold >= high_threshold:
+            raise ConfigError(
+                f"{parent}.low_threshold must be less than "
+                "high_threshold."
+            )
+    category_ids = require(
+        color_coding,
+        "category_ids",
+        parent
+    )
+
+    if not isinstance(category_ids, dict):
+        raise ConfigError(
+            f"{parent}.category_ids must be a JSON object."
+        )
+
+    configured_ids = []
+
+    placeholders = {
+        "REPLACE_WITH_CATEGORY_ID",
+        "LOW_CATEGORY_ID",
+        "NORMAL_CATEGORY_ID",
+        "HIGH_CATEGORY_ID",
+    }
+
+    for range_name in ("low", "normal", "high"):
+
+        category_id = require_string(
+            category_ids,
+            range_name,
+            f"{parent}.category_ids"
+        )
+
+        if (
+            category_id in placeholders
+            or category_id != category_id.strip()
+        ):
+            raise ConfigError(
+                f"{parent}.category_ids.{range_name} "
+                "must contain a valid category ID."
+            )
+
+        configured_ids.append(category_id)
+
+    if len(configured_ids) != len(set(configured_ids)):
+        raise ConfigError(
+            f"{parent}.category_ids must contain "
+            "three distinct category IDs."
+        )
+
+    fallback_ids = {
+        cid.strip() for cid in default_category_ids
+    }
+
+    if set(configured_ids).intersection(fallback_ids):
+        raise ConfigError(
+            f"{parent}.category_ids must not overlap "
+            "with skylight.category_ids."
+        )
+
+
+def validate_recovery_category_sets(skylight):
+    """Validate explicitly permitted historical category assignments."""
+
+    assignments = skylight.get(
+        "recovery_category_sets", []
+    )
+
+    if not isinstance(assignments, list):
+        raise ConfigError(
+            "skylight.recovery_category_sets must be a list."
+        )
+
+    for assignment in assignments:
+        if (
+            not isinstance(assignment, list)
+            or not assignment
+            or any(
+                not isinstance(cid, str)
+                or not cid.strip()
+                or cid != cid.strip()
+                or cid in {
+                    "REPLACE_WITH_CATEGORY_ID",
+                    "LOW_CATEGORY_ID",
+                    "NORMAL_CATEGORY_ID",
+                    "HIGH_CATEGORY_ID",
+                }
+                for cid in assignment
+            )
+        ):
+            raise ConfigError(
+                "Each recovery category assignment must "
+                "be a non-empty list of valid category IDs."
+            )
+
+        if len(assignment) != len(set(assignment)):
+            raise ConfigError(
+                "Recovery category assignment contains duplicates."
+            )
+
+
+def get_recognized_category_sets(skylight):
+    """Return category assignments for a validated configuration."""
+
+    assignments = [
+        list(skylight["category_ids"])
+    ]
+
+    color_coding = skylight.get("color_coding", {})
+
+    # Recognize configured color categories even when
+    # color coding is disabled.
+    color_categories = color_coding.get(
+        "category_ids", {}
+    )
+
+    for range_name in ("low", "normal", "high"):
+        if range_name in color_categories:
+            assignments.append(
+                [color_categories[range_name]]
+            )
+
+    # Include explicitly permitted historical assignments.
+    for assignment in skylight.get(
+        "recovery_category_sets", []
+    ):
+        assignments.append(list(assignment))
+
+    return assignments
+
+
+def get_recognized_category_sets(skylight):
+    """Return category assignments for a validated configuration."""
+
+    assignments = [
+        list(skylight["category_ids"])
+    ]
+
+    color_coding = skylight.get("color_coding", {})
+
+    # Recognize configured color categories even when
+    # color coding is disabled.
+    color_categories = color_coding.get(
+        "category_ids", {}
+    )
+
+    for range_name in ("low", "normal", "high"):
+        if range_name in color_categories:
+            assignments.append(
+                [color_categories[range_name]]
+            )
+
+    # Include explicitly permitted historical assignments.
+    for assignment in skylight.get(
+        "recovery_category_sets", []
+    ):
+        assignments.append(list(assignment))
+
+    return assignments
+
 def validate_config(config):
 
     if not isinstance(config, dict):
@@ -140,6 +347,10 @@ def validate_config(config):
         raise ConfigError(
             "skylight.category_ids contains duplicates."
         )
+    # Validate optional glucose color coding.
+    validate_color_coding(skylight, category_ids)
+
+    validate_recovery_category_sets(skylight)
 
     # Validate managed-since date.
     managed_since_value = require_string(
