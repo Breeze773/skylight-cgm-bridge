@@ -7,9 +7,16 @@ from zoneinfo import ZoneInfo
 
 from api_clients import DexcomClient, SkylightClient, RetryPolicy
 from calendar_manager import CalendarManager
-from config_loader import ConfigError, load_config
+from config_loader import (
+    ConfigError,
+    load_config,
+    get_recognized_category_sets,
+)
 from credentials import CredentialError, load_credentials
-from glucose_provider import get_glucose_summary
+from glucose_provider import (
+    GlucoseDisplay,
+    get_glucose_display,
+)
 from observability import HealthMonitor, configure_logging, log
 from shutdown import shutdown_signals, wait_for_shutdown
 
@@ -22,7 +29,98 @@ class BridgeState:
     event_id: str | None = None
     last_summary: str | None = None
     cleaned_day: date | None = None
+    last_category_ids: tuple[str, ...] | None = None
 
+def select_category_ids(classification, skylight_config):
+    """Resolve a glucose classification to a category assignment."""
+
+    fallback_ids = list(
+        skylight_config["category_ids"]
+    )
+
+    color_coding = skylight_config.get("color_coding", {})
+
+    if not color_coding.get("enabled", False):
+        return fallback_ids
+
+    if classification not in ("low", "normal", "high"):
+        return fallback_ids
+
+    return [
+        color_coding["category_ids"][classification]
+    ]
+
+
+async def retrieve_glucose_display(dexcom, config, tz):
+    """Retrieve glucose with a neutral fallback on failure."""
+
+    try:
+        return await asyncio.to_thread(
+            get_glucose_display,
+            dexcom,
+            config,
+            tz
+        )
+
+    except Exception as error:
+        log(
+            "Dexcom retrieval failed: "
+            f"{type(error).__name__}",
+            logging.WARNING
+        )
+
+        prefix = config["skylight"]["event_title_prefix"]
+
+        return GlucoseDisplay(
+            summary=f"{prefix}: Data unavailable"
+        )
+
+
+async def update_calendar_display(
+    skylight,
+    frame_id,
+    state,
+    display,
+    skylight_config
+):
+    """Update the summary and category only when needed."""
+
+    category_ids = select_category_ids(
+        display.classification,
+        skylight_config
+    )
+
+    category_key = tuple(sorted(category_ids))
+
+    if (
+        display.summary == state.last_summary
+        and category_key == state.last_category_ids
+    ):
+        log("No change - skipping update", logging.DEBUG)
+        return False
+
+    try:
+        await skylight.update_calendar_event(
+            frame_id,
+            state.event_id,
+            summary=display.summary,
+            category_ids=category_ids
+        )
+
+    except Exception:
+        # Force rediscovery following an uncertain update.
+        state.event_id = None
+        state.last_summary = None
+        state.last_category_ids = None
+        raise
+
+    # Cache state only after a successful update.
+    state.last_summary = display.summary
+    state.last_category_ids = category_key
+
+    log("Skylight event updated")
+
+    return True
 
 def seconds_until_next_poll(tz, poll_interval, now=None):
     if now is None:
@@ -54,6 +152,7 @@ async def prepare_calendar_day(
         state.day = current_day
         state.event_id = str(event.id)
         state.last_summary = None
+        state.last_category_ids = None
         log(f"Calendar event ready: {state.event_id}")
 
     # Failed cleanup is retried on the next poll.
@@ -113,7 +212,12 @@ async def main():
             skylight=skylight,
             frame_id=frame_id,
             timezone_name=timezone_name,
-            category_ids=category_ids
+            category_ids=category_ids,
+            recognized_category_sets=(
+                get_recognized_category_sets(
+                    config["skylight"]
+                )
+            )
         )
 
         try:
@@ -129,37 +233,27 @@ async def main():
                     if datetime.now(tz).date() != current_day:
                         continue
 
-                    # Retrieve and format current glucose.
-                    try:
-                        summary = await asyncio.to_thread(
-                            get_glucose_summary, dexcom, config, tz
-                        )
-                    except Exception as error:
-                        log(
-                            "Dexcom retrieval failed: "
-                            f"{type(error).__name__}",
-                            logging.WARNING
-                        )
-                        summary = f"{prefix}: Data unavailable"
+
+                    # Retrieve, format and classify glucose.
+                    display = await retrieve_glucose_display(
+                        dexcom, config, tz
+                    )
 
                     if stop_event.is_set():
                         break
+
                     if datetime.now(tz).date() != current_day:
                         continue
 
-                    # Update only when the display changes.
-                    if summary != state.last_summary:
-                        try:
-                            await skylight.update_calendar_event(
-                                frame_id, state.event_id, summary=summary
-                            )
-                        except Exception:
-                            state.event_id = None
-                            raise
-                        state.last_summary = summary
-                        log("Skylight event updated")
-                    else:
-                        log("No change - skipping update", logging.DEBUG)
+                    # Update the summary and category together.
+                    await update_calendar_display(
+                        skylight=skylight,
+                        frame_id=frame_id,
+                        state=state,
+                        display=display,
+                        skylight_config=config["skylight"]
+                    )
+
 
                 except Exception as error:
                     log(
@@ -187,7 +281,8 @@ async def main():
                         await skylight.update_calendar_event(
                             frame_id,
                             state.event_id,
-                            summary=f"{prefix}: Bridge stopped"
+                            summary=f"{prefix}: Bridge stopped",
+                            category_ids=category_ids
                         )
                         log("Shutdown status displayed")
             except Exception:
