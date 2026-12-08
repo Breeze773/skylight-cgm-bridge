@@ -3,7 +3,7 @@ FROM python:3.14-slim
 
 LABEL org.opencontainers.image.title="Skylight CGM Bridge"
 LABEL org.opencontainers.image.description="Dexcom CGM integration for Skylight Calendar"
-LABEL org.opencontainers.image.version="0.1.0"
+LABEL org.opencontainers.image.version="0.2.0"
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
