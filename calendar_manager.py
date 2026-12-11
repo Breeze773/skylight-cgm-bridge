@@ -30,20 +30,25 @@ def all_day_boundaries(day):
 
 class CalendarManager:
 
+
     def __init__(
         self,
         skylight,
         frame_id,
         timezone_name,
         category_ids,
-        marker=OWNERSHIP_MARKER
+        marker=OWNERSHIP_MARKER,
+        recognized_category_sets=None
     ):
         self.skylight = skylight
         self.frame_id = frame_id
         self.timezone_name = timezone_name
+
+        # Default categories used when creating new events.
         self.category_ids = [
             str(cid) for cid in category_ids
         ]
+
         self.marker = marker
 
         if not self.category_ids:
@@ -51,6 +56,26 @@ class CalendarManager:
 
         if not self.marker:
             raise ValueError("Ownership marker is required.")
+
+        # Exact category assignments accepted during recovery.
+        self.recognized_category_sets = {
+            frozenset(self.category_ids)
+        }
+
+        for assignment in recognized_category_sets or []:
+            if not isinstance(assignment, (list, tuple, set, frozenset)):
+                raise ValueError(
+                    "Category assignment must be a collection."
+                )
+
+            if not assignment:
+                raise ValueError(
+                    "Category assignment cannot be empty."
+                )
+
+            self.recognized_category_sets.add(
+                frozenset(str(cid) for cid in assignment)
+            )
 
     async def get_events(self, day):
         return await self.skylight.get_calendar_events(
@@ -62,6 +87,7 @@ class CalendarManager:
             timezone=self.timezone_name,
             include=["categories"]
         )
+
 
     def validate_event(self, event, day):
         if event.description != self.marker:
@@ -76,9 +102,11 @@ class CalendarManager:
         ):
             raise RuntimeError("Event date mismatch.")
 
-        if set(get_category_ids(event)) != set(
-            self.category_ids
-        ):
+        actual_categories = frozenset(
+            get_category_ids(event)
+        )
+
+        if actual_categories not in self.recognized_category_sets:
             raise RuntimeError("Event category mismatch.")
 
     async def find_event(self, day):

@@ -202,5 +202,215 @@ class TestRetryIntegration(unittest.IsolatedAsyncioTestCase):
             factory.return_value.close.assert_awaited_once()
 
 
+class TestSkylightColorUpdates(unittest.IsolatedAsyncioTestCase):
+
+    @patch("api_clients.PasswordAuth")
+    @patch("api_clients.Skylight")
+    async def test_summary_only_update(self, factory, auth):
+        factory.return_value = AsyncMock()
+
+        async with SkylightClient(CREDS) as client:
+            await client.update_calendar_event(
+                "frame",
+                "event",
+                summary="TEST SUMMARY"
+            )
+
+            factory.return_value.update_calendar_event.assert_awaited_once_with(
+                "frame",
+                "event",
+                summary="TEST SUMMARY"
+            )
+
+    @patch("api_clients.PasswordAuth")
+    @patch("api_clients.Skylight")
+    async def test_category_only_update(self, factory, auth):
+        factory.return_value = AsyncMock()
+
+        async with SkylightClient(CREDS) as client:
+            await client.update_calendar_event(
+                "frame",
+                "event",
+                category_ids=["1001"]
+            )
+
+            factory.return_value.update_calendar_event.assert_awaited_once_with(
+                "frame",
+                "event",
+                category_ids=["1001"]
+            )
+
+    @patch("api_clients.PasswordAuth")
+    @patch("api_clients.Skylight")
+    async def test_combined_summary_and_category_update(self, factory, auth):
+        factory.return_value = AsyncMock()
+
+        expected_event = SimpleNamespace(id="event")
+
+        factory.return_value.update_calendar_event.return_value = (
+            expected_event
+        )
+
+        async with SkylightClient(CREDS) as client:
+            client.health = Mock()
+
+            result = await client.update_calendar_event(
+                "frame",
+                "event",
+                summary="TEST SUMMARY",
+                category_ids=["1002"]
+            )
+
+            factory.return_value.update_calendar_event.assert_awaited_once_with(
+                "frame",
+                "event",
+                summary="TEST SUMMARY",
+                category_ids=["1002"]
+            )
+
+            self.assertIs(result, expected_event)
+            client.health.success.assert_called_once()
+            client.health.failure.assert_not_called()
+
+    @patch("api_clients.PasswordAuth")
+    @patch("api_clients.Skylight")
+    async def test_combined_update_timeout_not_replayed(self, factory, auth):
+        factory.return_value = AsyncMock()
+
+        async def slow(*args, **kwargs):
+            await asyncio.sleep(10)
+
+        factory.return_value.update_calendar_event.side_effect = slow
+
+        policy = RetryPolicy(
+            skylight_timeout_seconds=0.01
+        )
+
+        async with SkylightClient(CREDS, policy) as client:
+            client.health = Mock()
+
+            with self.assertRaises(TimeoutError):
+                await client.update_calendar_event(
+                    "frame",
+                    "event",
+                    summary="TEST SUMMARY",
+                    category_ids=["1003"]
+                )
+
+            with self.assertRaises(ReconnectCooldownError):
+                await client.update_calendar_event(
+                    "frame",
+                    "event",
+                    summary="TEST SUMMARY",
+                    category_ids=["1003"]
+                )
+
+            factory.return_value.update_calendar_event.assert_awaited_once()
+            factory.return_value.close.assert_awaited_once()
+            client.health.failure.assert_called_once()
+            client.health.success.assert_not_called()
+
+    @patch("api_clients.PasswordAuth")
+    @patch("api_clients.Skylight")
+    async def test_combined_update_authentication_recovery(self, factory, auth):
+        first = AsyncMock()
+        second = AsyncMock()
+
+        first.update_calendar_event.side_effect = (
+            AuthenticationError("test")
+        )
+
+        second.update_calendar_event.return_value = (
+            SimpleNamespace(id="event")
+        )
+
+        factory.side_effect = [first, second]
+
+        async with SkylightClient(CREDS) as client:
+
+            with patch("api_clients.monotonic", return_value=100):
+
+                with self.assertRaises(AuthenticationError):
+                    await client.update_calendar_event(
+                        "frame",
+                        "event",
+                        summary="TEST SUMMARY",
+                        category_ids=["1002"]
+                    )
+
+                with self.assertRaises(ReconnectCooldownError):
+                    await client.update_calendar_event(
+                        "frame",
+                        "event",
+                        summary="TEST SUMMARY",
+                        category_ids=["1002"]
+                    )
+
+                first.update_calendar_event.assert_awaited_once()
+                first.close.assert_awaited_once()
+
+            with patch("api_clients.monotonic", return_value=400):
+
+                result = await client.update_calendar_event(
+                    "frame",
+                    "event",
+                    summary="UPDATED SUMMARY",
+                    category_ids=["1003"]
+                )
+
+                self.assertEqual(result.id, "event")
+
+                second.update_calendar_event.assert_awaited_once_with(
+                    "frame",
+                    "event",
+                    summary="UPDATED SUMMARY",
+                    category_ids=["1003"]
+                )
+
+            self.assertEqual(factory.call_count, 2)
+
+    @patch("api_clients.PasswordAuth")
+    @patch("api_clients.Skylight")
+    async def test_combined_update_rate_limit(self, factory, auth):
+        factory.return_value = AsyncMock()
+
+        error = RuntimeError("Simulated rate limit")
+
+        error.response = SimpleNamespace(
+            status_code=429,
+            headers={"Retry-After": "1200"}
+        )
+
+        factory.return_value.update_calendar_event.side_effect = error
+
+        async with SkylightClient(CREDS) as client:
+
+            with patch("api_clients.monotonic", return_value=100):
+
+                with self.assertRaises(RuntimeError):
+                    await client.update_calendar_event(
+                        "frame",
+                        "event",
+                        summary="TEST SUMMARY",
+                        category_ids=["1001"]
+                    )
+
+                self.assertEqual(
+                    client._backoff.retry_at,
+                    1300
+                )
+
+            with patch("api_clients.monotonic", return_value=1000):
+
+                with self.assertRaises(ReconnectCooldownError):
+                    await client.update_calendar_event(
+                        "frame",
+                        "event",
+                        summary="TEST SUMMARY",
+                        category_ids=["1001"]
+                    )
+
+            factory.return_value.update_calendar_event.assert_awaited_once()
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
