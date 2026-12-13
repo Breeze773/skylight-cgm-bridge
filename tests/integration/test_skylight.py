@@ -1,41 +1,90 @@
-
 import asyncio
+import logging
+import os
+import unittest
+
+from contextlib import redirect_stdout, redirect_stderr
 from datetime import datetime, timedelta
-from getpass import getpass
 from zoneinfo import ZoneInfo
 
 from pyskylight import PasswordAuth, Skylight
 
-FRAME_ID = "5483692"
+from tests.integration.credential_utils import (
+    live_tests_enabled,
+    get_skylight_credentials,
+    get_skylight_frame_id,
+)
+
+
 TIMEZONE = "America/Chicago"
 
 
-async def main():
-    email = input("Skylight email: ")
-    password = getpass("Skylight password: ")
+@unittest.skipUnless(
+    live_tests_enabled(),
+    "Live integration tests are disabled"
+)
+class TestSkylightIntegration(
+    unittest.IsolatedAsyncioTestCase
+):
 
-    today = datetime.now(ZoneInfo(TIMEZONE)).date()
-    tomorrow = today + timedelta(days=1)
+    async def test_get_calendar_events(self):
+        """Retrieve calendar events without modifying them."""
 
-    async with Skylight(
-        PasswordAuth(email, password)
-    ) as skylight:
+        email, password = get_skylight_credentials()
+        frame_id = get_skylight_frame_id()
 
-        events = await skylight.get_calendar_events(
-            FRAME_ID,
-            date_min=today.isoformat(),
-            date_max=tomorrow.isoformat(),
-            timezone=TIMEZONE
+        today = datetime.now(ZoneInfo(TIMEZONE)).date()
+        tomorrow = today + timedelta(days=1)
+
+        previous_log_level = logging.root.manager.disable
+
+        try:
+            logging.disable(logging.CRITICAL)
+
+            with open(os.devnull, "w") as output:
+                with redirect_stdout(output), redirect_stderr(output):
+                    async with asyncio.timeout(60):
+                        async with Skylight(
+                            PasswordAuth(email, password)
+                        ) as skylight:
+
+                            events = await skylight.get_calendar_events(
+                                frame_id,
+                                date_min=today.isoformat(),
+                                date_max=tomorrow.isoformat(),
+                                timezone=TIMEZONE
+                            )
+
+        except Exception as error:
+            raise AssertionError(
+                "Skylight API request failed: "
+                f"{type(error).__name__}"
+            ) from None
+
+        finally:
+            logging.disable(previous_log_level)
+
+        self.assertTrue(
+            isinstance(events, list),
+            "Expected a list of calendar events"
         )
 
-        print(f"\nFound {len(events)} calendar events.\n")
-
         for event in events:
-            print(f"Event ID: {event.id}")
-            print(f"Summary:  {event.summary}")
-            print(f"All day:  {event.all_day}")
-            print("-" * 40)
+            self.assertTrue(
+                bool(getattr(event, "id", None)),
+                "Calendar event has no ID"
+            )
+
+            self.assertTrue(
+                hasattr(event, "summary"),
+                "Calendar event has no summary field"
+            )
+
+            self.assertTrue(
+                hasattr(event, "all_day"),
+                "Calendar event has no all_day field"
+            )
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    unittest.main(verbosity=2)
