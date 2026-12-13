@@ -70,4 +70,4 @@ jobs:
           CGM_TEST_SKYLIGHT_EMAIL: ${{ secrets.CGM_TEST_SKYLIGHT_EMAIL }}
           CGM_TEST_SKYLIGHT_PASSWORD: ${{ secrets.CGM_TEST_SKYLIGHT_PASSWORD }}
           CGM_TEST_SKYLIGHT_FRAME_ID: ${{ secrets.CGM_TEST_SKYLIGHT_FRAME_ID }}
-        run: python -m unittest tests.integration.test_skylight -v
+        run: python -m unittest tests.integration.test_skylight tests.integration.test_skylight_categories -v
