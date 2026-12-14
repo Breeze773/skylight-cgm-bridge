@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 
 from pyskylight import PasswordAuth, Skylight
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.json"
+CONFIG_PATH = Path(__file__).resolve().parents[3] / "config.json"
 
 TEST_TITLE = "BG TEST - Lifecycle"
 TEST_MARKER = "managed-by: skylight-cgm-bridge-test"

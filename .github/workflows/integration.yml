@@ -1,4 +1,4 @@
-name: Live Integration Tests
+﻿name: Live Integration Tests
 
 on:
   push:
@@ -41,7 +41,7 @@ jobs:
           CGM_TEST_DEXCOM_REGION: "us"
           CGM_TEST_DEXCOM_USERNAME: ${{ secrets.CGM_TEST_DEXCOM_USERNAME }}
           CGM_TEST_DEXCOM_PASSWORD: ${{ secrets.CGM_TEST_DEXCOM_PASSWORD }}
-        run: python -m unittest tests.integration.test_dexcom -v
+        run: python -m unittest tests.integration.read_only.test_dexcom -v
 
   skylight-integration:
     name: Skylight Integration Tests
@@ -70,7 +70,7 @@ jobs:
           CGM_TEST_SKYLIGHT_EMAIL: ${{ secrets.CGM_TEST_SKYLIGHT_EMAIL }}
           CGM_TEST_SKYLIGHT_PASSWORD: ${{ secrets.CGM_TEST_SKYLIGHT_PASSWORD }}
           CGM_TEST_SKYLIGHT_FRAME_ID: ${{ secrets.CGM_TEST_SKYLIGHT_FRAME_ID }}
-        run: python -m unittest tests.integration.test_skylight tests.integration.test_skylight_categories tests.integration.test_event_discovery  -v
+        run: python -m unittest tests.integration.read_only.test_skylight tests.integration.read_only.test_skylight_categories tests.integration.read_only.test_event_discovery  -v
 
 
   cross-provider-integration:
@@ -104,5 +104,5 @@ jobs:
           CGM_TEST_SKYLIGHT_EMAIL: ${{ secrets.CGM_TEST_SKYLIGHT_EMAIL }}
           CGM_TEST_SKYLIGHT_PASSWORD: ${{ secrets.CGM_TEST_SKYLIGHT_PASSWORD }}
           CGM_TEST_SKYLIGHT_FRAME_ID: ${{ secrets.CGM_TEST_SKYLIGHT_FRAME_ID }}
-        run: python -m unittest tests.integration.test_integration -v
+        run: python -m unittest tests.integration.read_only.test_integration -v
 
