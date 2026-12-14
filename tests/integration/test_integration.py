@@ -1,90 +1,156 @@
 
 import asyncio
-from datetime import datetime, timezone
-from getpass import getpass
+import logging
+import os
+import unittest
+
+from contextlib import redirect_stdout, redirect_stderr
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from pydexcom import Dexcom
 from pyskylight import PasswordAuth, Skylight
 
-FRAME_ID = "5483692"
-EVENT_ID = "15554225742"
+from glucose_provider import format_glucose_display
+
+from tests.integration.credential_utils import (
+    live_tests_enabled,
+    get_dexcom_credentials,
+    get_dexcom_region,
+    get_skylight_credentials,
+    get_skylight_frame_id,
+)
+
+
 TIMEZONE = "America/Chicago"
 STALE_AFTER_MINUTES = 10
 
+COLOR_CODING = {
+    "enabled": True,
+    "low_threshold": 70,
+    "high_threshold": 180,
+}
 
-async def main():
-    # Retrieve credentials
-    dexcom_username = input("Dexcom username: ")
-    dexcom_password = getpass("Dexcom password: ")
 
-    skylight_email = input("Skylight email: ")
-    skylight_password = getpass("Skylight password: ")
+@unittest.skipUnless(
+    live_tests_enabled(),
+    "Live integration tests are disabled"
+)
+class TestCrossProviderIntegration(
+    unittest.IsolatedAsyncioTestCase
+):
 
-    # Retrieve glucose reading
-    print("\nRetrieving Dexcom glucose reading...")
+    async def test_read_only_glucose_pipeline(self):
+        """Validate glucose formatting and calendar connectivity."""
 
-    dexcom = Dexcom(
-        username=dexcom_username,
-        password=dexcom_password,
-        region="us"
-    )
+        username, password = get_dexcom_credentials()
+        region = get_dexcom_region()
 
-    reading = dexcom.get_current_glucose_reading()
+        email, skylight_password = get_skylight_credentials()
+        frame_id = get_skylight_frame_id()
 
-    if reading is None:
-        summary = "BG: Data unavailable"
+        tz = ZoneInfo(TIMEZONE)
 
-    elif reading.datetime.utcoffset() is None:
-        summary = "BG: Invalid timestamp"
-
-    else:
-        local_time = reading.datetime.astimezone(
-            ZoneInfo(TIMEZONE)
-        )
-
-        age_minutes = (
-            datetime.now(timezone.utc)
-            - reading.datetime.astimezone(timezone.utc)
-        ).total_seconds() / 60
-
-        print(f"Glucose:   {reading.value} mg/dL")
-        print(f"Trend:     {reading.trend_description}")
-        print(f"Timestamp: {local_time}")
-        print(f"Age:       {age_minutes:.1f} minutes")
-
-        if age_minutes < -2:
-            summary = "BG: Invalid timestamp"
-
-        elif age_minutes >= STALE_AFTER_MINUTES:
-            summary = "BG: STALE - Check Dexcom"
-
-        else:
-            summary = (
-                f"BG {reading.value} mg/dL "
-                f"{reading.trend_arrow} | "
-                f"{local_time.strftime('%I:%M %p')}"
+        def retrieve_reading():
+            dexcom = Dexcom(
+                username=username,
+                password=password,
+                region=region
             )
 
-    # Update Skylight calendar event
-    print(f"\nUpdating Skylight event {EVENT_ID}...")
-    print(f"New summary: {summary}")
+            return dexcom.get_current_glucose_reading()
 
-    async with Skylight(
-        PasswordAuth(skylight_email, skylight_password)
-    ) as skylight:
+        previous_log_level = logging.root.manager.disable
 
-        event = await skylight.update_calendar_event(
-            FRAME_ID,
-            EVENT_ID,
-            summary=summary
+        try:
+            logging.disable(logging.CRITICAL)
+
+            with open(os.devnull, "w") as output:
+                with redirect_stdout(output), redirect_stderr(output):
+
+                    reading = await asyncio.to_thread(
+                        retrieve_reading
+                    )
+
+                    display = format_glucose_display(
+                        reading=reading,
+                        now=datetime.now(timezone.utc),
+                        tz=tz,
+                        prefix="BG",
+                        stale_after_minutes=STALE_AFTER_MINUTES,
+                        color_coding=COLOR_CODING
+                    )
+
+                    today = datetime.now(tz).date()
+                    tomorrow = today + timedelta(days=1)
+
+                    async with asyncio.timeout(60):
+                        async with Skylight(
+                            PasswordAuth(
+                                email,
+                                skylight_password
+                            )
+                        ) as skylight:
+
+                            events = await skylight.get_calendar_events(
+                                frame_id,
+                                date_min=today.isoformat(),
+                                date_max=tomorrow.isoformat(),
+                                timezone=TIMEZONE
+                            )
+
+        except Exception as error:
+            raise AssertionError(
+                "Cross-provider integration failed: "
+                f"{type(error).__name__}"
+            ) from None
+
+        finally:
+            logging.disable(previous_log_level)
+
+        self.assertTrue(
+            reading is not None,
+            "No glucose reading available"
         )
 
-        print("\nSkylight event updated successfully.")
-        print(f"Event ID: {event.id}")
-        print(f"Summary:  {event.summary}")
-        print(f"All day:  {event.all_day}")
+        self.assertTrue(
+            display.classification in (
+                "low", "normal", "high"
+            ),
+            "No valid current glucose classification"
+        )
+
+        self.assertTrue(
+            display.summary.startswith("BG "),
+            "Invalid glucose summary"
+        )
+
+        self.assertTrue(
+            "mg/dL" in display.summary,
+            "Glucose units missing from summary"
+        )
+
+        value = reading.value
+
+        if value <= COLOR_CODING["low_threshold"]:
+            expected_classification = "low"
+
+        elif value > COLOR_CODING["high_threshold"]:
+            expected_classification = "high"
+
+        else:
+            expected_classification = "normal"
+
+        self.assertTrue(
+            display.classification == expected_classification,
+            "Glucose classification mismatch"
+        )
+
+        self.assertTrue(
+            isinstance(events, list),
+            "Invalid Skylight calendar response"
+        )
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    unittest.main(verbosity=2)
