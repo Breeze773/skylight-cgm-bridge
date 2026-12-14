@@ -71,3 +71,38 @@ jobs:
           CGM_TEST_SKYLIGHT_PASSWORD: ${{ secrets.CGM_TEST_SKYLIGHT_PASSWORD }}
           CGM_TEST_SKYLIGHT_FRAME_ID: ${{ secrets.CGM_TEST_SKYLIGHT_FRAME_ID }}
         run: python -m unittest tests.integration.test_skylight tests.integration.test_skylight_categories tests.integration.test_event_discovery  -v
+
+
+      cross-provider-integration:
+        name: Cross-Provider Integration Tests
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+
+        environment: live-integration
+
+        steps:
+          - name: Checkout repository
+            uses: actions/checkout@v6
+            with:
+              persist-credentials: false
+
+          - name: Set up Python
+            uses: actions/setup-python@v6
+            with:
+              python-version: "3.14"
+
+          - name: Install dependencies
+            run: python -m pip install -r requirements.txt
+
+          - name: Run cross-provider integration tests
+            env:
+              CGM_RUN_LIVE_TESTS: "1"
+              CGM_ALLOW_TEST_WRITES: "0"
+              CGM_TEST_DEXCOM_REGION: "us"
+              CGM_TEST_DEXCOM_USERNAME: ${{ secrets.CGM_TEST_DEXCOM_USERNAME }}
+              CGM_TEST_DEXCOM_PASSWORD: ${{ secrets.CGM_TEST_DEXCOM_PASSWORD }}
+              CGM_TEST_SKYLIGHT_EMAIL: ${{ secrets.CGM_TEST_SKYLIGHT_EMAIL }}
+              CGM_TEST_SKYLIGHT_PASSWORD: ${{ secrets.CGM_TEST_SKYLIGHT_PASSWORD }}
+              CGM_TEST_SKYLIGHT_FRAME_ID: ${{ secrets.CGM_TEST_SKYLIGHT_FRAME_ID }}
+            run: python -m unittest tests.integration.test_integration -v
+
