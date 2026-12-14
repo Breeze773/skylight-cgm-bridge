@@ -1,173 +1,118 @@
 ﻿
 import asyncio
-import json
-from datetime import date, timedelta
-from getpass import getpass
-from pathlib import Path
+import logging
+import os
+import unittest
+
+from contextlib import redirect_stdout, redirect_stderr
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from pyskylight import PasswordAuth, Skylight
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.json"
+from calendar_manager import (
+    OWNERSHIP_MARKER,
+    get_category_ids,
+)
 
-OWNERSHIP_MARKER = "managed-by: skylight-cgm-bridge"
-
-
-def get_category_ids(event):
-    if event.category_ids:
-        return [str(cid) for cid in event.category_ids]
-
-    if event.category_id:
-        return [str(event.category_id)]
-
-    return []
+from tests.integration.credential_utils import (
+    live_tests_enabled,
+    get_skylight_credentials,
+    get_skylight_frame_id,
+)
 
 
-def is_managed_event(event):
-    return (
-        event.all_day is True
-        and event.description == OWNERSHIP_MARKER
-    )
+TIMEZONE = "America/Chicago"
 
 
-async def main():
-    with CONFIG_PATH.open(encoding="utf-8") as file:
-        config = json.load(file)
+@unittest.skipUnless(
+    live_tests_enabled(),
+    "Live integration tests are disabled"
+)
+class TestEventDiscoveryIntegration(
+    unittest.IsolatedAsyncioTestCase
+):
 
-    frame_id = config["skylight"]["frame_id"]
-    original_event_id = config["skylight"]["event_id"]
-    timezone = config["timezone"]
+    async def test_discover_managed_event(self):
+        """Discover today's managed event without modifying it."""
 
-    target_date = date.fromisoformat(
-        config["skylight"]["event_date"]
-    )
-    next_date = target_date + timedelta(days=1)
+        email, password = get_skylight_credentials()
+        frame_id = get_skylight_frame_id()
 
-    email = input("Skylight email: ")
-    password = getpass("Skylight password: ")
+        today = datetime.now(ZoneInfo(TIMEZONE)).date()
+        tomorrow = today + timedelta(days=1)
 
-    async with Skylight(
-        PasswordAuth(email, password)
-    ) as skylight:
+        previous_log_level = logging.root.manager.disable
 
-        async def get_events():
-            return await skylight.get_calendar_events(
-                frame_id,
-                date_min=target_date.isoformat(),
-                date_max=next_date.isoformat(),
-                timezone=timezone,
-                include=["categories"]
-            )
+        try:
+            logging.disable(logging.CRITICAL)
 
-        print("\nRetrieving calendar events...")
-        events = await get_events()
+            with open(os.devnull, "w") as output:
+                with redirect_stdout(output), redirect_stderr(output):
+                    async with asyncio.timeout(60):
+                        async with Skylight(
+                            PasswordAuth(email, password)
+                        ) as skylight:
 
-        managed_events = [
-            event for event in events
-            if is_managed_event(event)
-        ]
+                            events = await skylight.get_calendar_events(
+                                frame_id,
+                                date_min=today.isoformat(),
+                                date_max=tomorrow.isoformat(),
+                                timezone=TIMEZONE,
+                                include=["categories"]
+                            )
 
-        if len(managed_events) > 1:
-            raise RuntimeError(
-                "Multiple managed events found. "
-                "No changes made."
-            )
+        except Exception as error:
+            raise AssertionError(
+                "Event discovery failed: "
+                f"{type(error).__name__}"
+            ) from None
 
-        if managed_events:
-            existing = managed_events[0]
-
-            if str(existing.id) != str(original_event_id):
-                raise RuntimeError(
-                    "Managed event does not match "
-                    "the configured event ID."
-                )
-
-            print("Existing managed event found.")
-            print(f"Event ID: {existing.id}")
-            print("Adoption not required.")
-
-        else:
-            original = next(
-                (
-                    event for event in events
-                    if str(event.id) == str(original_event_id)
-                ),
-                None
-            )
-
-            if original is None:
-                raise RuntimeError(
-                    "Original glucose event not found."
-                )
-
-            if not original.all_day:
-                raise RuntimeError(
-                    "Original event is not all-day."
-                )
-
-            if not get_category_ids(original):
-                raise RuntimeError(
-                    "Original event has no category."
-                )
-
-            if original.description:
-                raise RuntimeError(
-                    "Original event already has a "
-                    "description. No changes made."
-                )
-
-            print("\nOriginal glucose event found.")
-            print(f"Event ID: {original.id}")
-            print(f"Summary:  {original.summary}")
-
-            confirmation = input(
-                "\nAdopt this event? (yes/no): "
-            )
-
-            if confirmation.lower().strip() != "yes":
-                print("Adoption cancelled.")
-                return
-
-            await skylight.update_calendar_event(
-                frame_id,
-                original_event_id,
-                description=OWNERSHIP_MARKER
-            )
-
-            print("Ownership marker assigned.")
-
-        # Rediscover the event without searching by ID
-        print("\nDiscovering managed calendar events...")
-
-        events = await get_events()
+        finally:
+            logging.disable(previous_log_level)
 
         managed_events = [
             event for event in events
-            if is_managed_event(event)
+            if event.description == OWNERSHIP_MARKER
         ]
 
-        if len(managed_events) != 1:
-            raise RuntimeError(
-                "Expected exactly one managed event."
-            )
+        self.assertTrue(
+            len(managed_events) == 1,
+            "Expected exactly one managed calendar event"
+        )
 
         managed = managed_events[0]
 
-        if str(managed.id) != str(original_event_id):
-            raise RuntimeError(
-                "Discovered unexpected event ID."
-            )
+        self.assertTrue(
+            bool(managed.id),
+            "Managed event has no ID"
+        )
 
-        print("\nPASS: Exactly one managed event found.")
-        print(f"Event ID:     {managed.id}")
-        print(f"Summary:      {managed.summary}")
-        print(f"Description:  {managed.description}")
-        print(f"All day:      {managed.all_day}")
-        print(f"Starts at:    {managed.starts_at}")
-        print(f"Ends at:      {managed.ends_at}")
-        print(f"Category IDs: {get_category_ids(managed)}")
+        self.assertTrue(
+            managed.all_day is True,
+            "Managed event is not all-day"
+        )
 
-        print("\nPASS: Ownership discovery successful.")
+        self.assertTrue(
+            managed.starts_at is not None,
+            "Managed event has no start date"
+        )
+
+        self.assertTrue(
+            managed.starts_at.date() == today,
+            "Managed event has an unexpected start date"
+        )
+
+        self.assertTrue(
+            bool(get_category_ids(managed)),
+            "Managed event has no assigned category"
+        )
+
+        self.assertTrue(
+            bool(managed.summary),
+            "Managed event has no summary"
+        )
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    unittest.main(verbosity=2)
