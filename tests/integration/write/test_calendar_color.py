@@ -1,4 +1,4 @@
-
+﻿
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
@@ -12,7 +12,7 @@ from pyskylight import PasswordAuth, Skylight
 
 async def main():
     config_path = (
-        Path(__file__).resolve().parents[2] / "config.json"
+        Path(__file__).resolve().parents[3] / "config.json"
     )
 
     with config_path.open(encoding="utf-8") as file:

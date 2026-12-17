@@ -14,7 +14,7 @@ from calendar_manager import (
     get_category_ids
 )
 
-CONFIG_PATH = Path(__file__).resolve().parents[2] / "config.json"
+CONFIG_PATH = Path(__file__).resolve().parents[3] / "config.json"
 
 TEST_MARKER = (
     "managed-by: skylight-cgm-bridge-recovery-test"
