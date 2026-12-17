@@ -14,6 +14,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
+    concurrency:
+      group: docker-publish-${{ github.sha }}
+      cancel-in-progress: false
+
     if: >-
       (github.event_name == 'push' ||
        github.event_name == 'workflow_dispatch') &&
@@ -38,7 +42,92 @@ jobs:
       - name: Verify Docker availability
         run: docker version
 
+      - name: Authenticate to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io \
+            --username "$GITHUB_ACTOR" \
+            --password-stdin
+
+      - name: Check whether SHA-tagged image exists
+        id: registry
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          REPOSITORY="${IMAGE_NAME#ghcr.io/}"
+
+          TOKEN_RESPONSE=$(curl \
+            --silent \
+            --show-error \
+            --fail \
+            --connect-timeout 10 \
+            --max-time 30 \
+            --user "${GITHUB_ACTOR}:${GHCR_TOKEN}" \
+            "https://ghcr.io/token?service=ghcr.io&scope=repository:${REPOSITORY}:pull")
+
+          REGISTRY_TOKEN=$(printf '%s' "$TOKEN_RESPONSE" \
+            | jq -er '.token | select(type == "string" and length > 0)')
+
+          echo "::add-mask::$REGISTRY_TOKEN"
+
+          MANIFEST_FILE=$(mktemp)
+          trap 'rm -f "$MANIFEST_FILE"' EXIT
+
+          ACCEPT="application/vnd.oci.image.manifest.v1+json"
+          ACCEPT="$ACCEPT, application/vnd.oci.image.index.v1+json"
+          ACCEPT="$ACCEPT, application/vnd.docker.distribution.manifest.v2+json"
+          ACCEPT="$ACCEPT, application/vnd.docker.distribution.manifest.list.v2+json"
+
+          HTTP_STATUS=$(curl \
+            --silent \
+            --show-error \
+            --connect-timeout 10 \
+            --max-time 30 \
+            --output "$MANIFEST_FILE" \
+            --write-out '%{http_code}' \
+            --header "Authorization: Bearer $REGISTRY_TOKEN" \
+            --header "Accept: $ACCEPT" \
+            "https://ghcr.io/v2/${REPOSITORY}/manifests/${IMAGE_TAG}")
+
+          case "$HTTP_STATUS" in
+            200)
+              jq -e '.schemaVersion == 2' "$MANIFEST_FILE" > /dev/null
+
+              DIGEST="sha256:$(sha256sum "$MANIFEST_FILE" | awk '{print $1}')"
+
+              echo "exists=true" >> "$GITHUB_OUTPUT"
+              echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+              echo "SHA-tagged image already exists."
+              echo "Existing digest: $DIGEST"
+              echo "Existing image will be reused."
+              ;;
+
+            404)
+              if jq -e '(.errors | length > 0) and all(.errors[]; .code == "MANIFEST_UNKNOWN")' \
+                "$MANIFEST_FILE" > /dev/null; then
+
+                echo "exists=false" >> "$GITHUB_OUTPUT"
+                echo "SHA-tagged image does not exist."
+                echo "A new image will be built."
+
+              else
+                echo "::error::Registry returned an unexpected not-found response."
+                exit 1
+              fi
+              ;;
+
+            *)
+              echo "::error::Registry lookup failed with HTTP status $HTTP_STATUS."
+              exit 1
+              ;;
+          esac
+
       - name: Build Docker image
+        if: steps.registry.outputs.exists == 'false'
         shell: bash
         run: |
           docker build \
@@ -48,11 +137,33 @@ jobs:
             --tag "$IMAGE" \
             .
 
+      - name: Pull existing Docker image
+        if: steps.registry.outputs.exists == 'true'
+        shell: bash
+        env:
+          EXISTING_DIGEST: ${{ steps.registry.outputs.digest }}
+        run: |
+          docker pull "$IMAGE_NAME@$EXISTING_DIGEST"
+          docker tag "$IMAGE_NAME@$EXISTING_DIGEST" "$IMAGE"
+
       - name: Inspect Docker image
         shell: bash
         run: |
           docker image inspect "$IMAGE" \
             --format 'OS={{.Os}} Architecture={{.Architecture}} User={{.Config.User}}'
+
+      - name: Verify image source revision
+        shell: bash
+        run: |
+          REVISION=$(docker image inspect "$IMAGE" \
+            --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+
+          if [[ "$REVISION" != "$GITHUB_SHA" ]]; then
+            echo "::error::Image revision does not match the tested commit."
+            exit 1
+          fi
+
+          echo "Image source revision verified."
 
       - name: Verify non-root execution
         shell: bash
@@ -113,34 +224,72 @@ jobs:
           PY
 
       - name: Publish image to GHCR
+        if: steps.registry.outputs.exists == 'false'
         shell: bash
-        env:
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io \
-            --username "$GITHUB_ACTOR" \
-            --password-stdin
-
-          trap 'docker logout ghcr.io' EXIT
-
           docker push "$IMAGE"
 
-          docker buildx imagetools inspect "$IMAGE"
+      - name: Verify registry image and digest
+        shell: bash
+        env:
+          EXISTING_IMAGE: ${{ steps.registry.outputs.exists }}
+          EXISTING_DIGEST: ${{ steps.registry.outputs.digest }}
+        run: |
+          INSPECTION=$(docker buildx imagetools inspect "$IMAGE")
+
+          printf '%s\n' "$INSPECTION"
+
+          DIGEST=$(printf '%s\n' "$INSPECTION" \
+            | awk '$1 == "Digest:" && !found {print $2; found=1}')
+
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Unable to determine registry image digest."
+            exit 1
+          fi
+
+          if [[ "$EXISTING_IMAGE" == "true" ]]; then
+            if [[ "$DIGEST" != "$EXISTING_DIGEST" ]]; then
+              echo "::error::Existing image digest has changed."
+              exit 1
+            fi
+
+            echo "Existing image digest preserved."
+          fi
+
+          echo "IMAGE_DIGEST=$DIGEST" >> "$GITHUB_ENV"
 
       - name: Generate build summary
         shell: bash
+        env:
+          EXISTING_IMAGE: ${{ steps.registry.outputs.exists }}
         run: |
           {
             echo "## Docker Build and Publish"
             echo ""
-            echo "Docker image successfully built and published."
+
+            if [[ "$EXISTING_IMAGE" == "true" ]]; then
+              echo "Existing image reused and validated."
+              echo "No image was rebuilt or republished."
+            else
+              echo "New Docker image built, validated and published."
+            fi
+
             echo ""
             echo "- Image: \`$IMAGE\`"
             echo "- Commit: \`$GITHUB_SHA\`"
-            echo "- Registry: GHCR"
+            echo "- Digest: \`$IMAGE_DIGEST\`"
             echo ""
-            echo "### Pull command"
+            echo "### Pull by tag"
             echo '```bash'
             echo "docker pull $IMAGE"
             echo '```'
+            echo ""
+            echo "### Pull by immutable digest"
+            echo '```bash'
+            echo "docker pull $IMAGE_NAME@$IMAGE_DIGEST"
+            echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io
