@@ -76,8 +76,9 @@ class TestEventDiscoveryIntegration(
             if event.description == OWNERSHIP_MARKER
         ]
 
-        self.assertTrue(
-            len(managed_events) == 1,
+        self.assertEqual(
+            len(managed_events),
+            1,
             "Expected exactly one managed calendar event"
         )
 
