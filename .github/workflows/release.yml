@@ -17,6 +17,7 @@ on:
 permissions:
   contents: read
   packages: read
+  actions: read
 
 jobs:
   validate-release:
@@ -81,6 +82,124 @@ jobs:
           echo "RELEASE_COMMIT=$RELEASE_COMMIT" >> "$GITHUB_ENV"
 
           echo "Release commit validated: $RELEASE_COMMIT"
+
+      - name: Verify successful CI execution
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "Searching for successful CI runs for $RELEASE_COMMIT"
+
+          RUNS=$(gh api \
+            --method GET \
+            --paginate \
+            --slurp \
+            "repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs" \
+            -f branch=master \
+            -f head_sha="$RELEASE_COMMIT" \
+            -f status=success \
+            -f per_page=100)
+
+          CI_RUN_ID=$(jq -r --arg sha "$RELEASE_COMMIT" '
+            [
+              .[].workflow_runs[]
+              | select(
+                  .head_sha == $sha
+                  and .head_branch == "master"
+                  and .status == "completed"
+                  and .conclusion == "success"
+                  and (
+                    .event == "push"
+                    or .event == "workflow_dispatch"
+                  )
+                )
+            ]
+            | max_by(.run_number)
+            | .id // empty
+          ' <<< "$RUNS")
+
+          if [[ -z "$CI_RUN_ID" ]]; then
+            echo "::error::No successful master CI run found for release commit."
+            exit 1
+          fi
+
+          echo "Successful CI run found: $CI_RUN_ID"
+
+          JOBS=$(gh api \
+            --method GET \
+            --paginate \
+            --slurp \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${CI_RUN_ID}/jobs" \
+            -f filter=latest \
+            -f per_page=100)
+
+          echo "CI job results:"
+
+          jq -r '
+            .[].jobs[]
+            | "\(.name): \(.conclusion)"
+          ' <<< "$JOBS"
+
+          if ! jq -e '
+            def passed($count):
+              (length == $count)
+              and all(.[];
+                .status == "completed"
+                and .conclusion == "success"
+              );
+
+            [.[].jobs[]] as $jobs
+
+            | (
+                $jobs
+                | map(select(.name == "Unit Tests"))
+                | passed(1)
+              )
+            and (
+                $jobs
+                | map(select(
+                    .name | startswith("Live Integration Tests / ")
+                  ))
+                | passed_at_least(3)
+              )
+            and (
+                $jobs
+                | map(select(
+                    .name | startswith("Docker Build and Publish / ")
+                  ))
+                | passed(1)
+              )
+          ' <<< "$JOBS" > /dev/null; then
+            echo "::error::One or more required CI jobs are missing or unsuccessful."
+            exit 1
+          fi
+          def passed_at_least($count):
+            (length >= $count)
+            and all(.[];
+              .status == "completed"
+            and .conclusion == "success"
+          );
+          CI_JOB_COUNT=$(jq '
+            [
+              .[].jobs[]
+              | select(
+                  .name == "Unit Tests"
+                  or (.name | startswith("Live Integration Tests / "))
+                  or (.name | startswith("Docker Build and Publish / "))
+                )
+            ]
+            | length
+          ' <<< "$JOBS")
+          
+          echo "CI_JOB_COUNT=$CI_JOB_COUNT" >> "$GITHUB_ENV"
+
+          CI_RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${CI_RUN_ID}"
+
+          echo "CI_RUN_ID=$CI_RUN_ID" >> "$GITHUB_ENV"
+          echo "CI_RUN_URL=$CI_RUN_URL" >> "$GITHUB_ENV"
+
+          echo "All required CI jobs completed successfully."
+          echo "Validated CI run: $CI_RUN_URL"
 
       - name: Generate source image reference
         shell: bash
@@ -159,7 +278,9 @@ jobs:
             echo "- Proposed release: \`$RELEASE_VERSION\`"
             echo "- Image version: \`$IMAGE_VERSION\`"
             echo "- Source commit: \`$RELEASE_COMMIT\`"
-            echo "- Source image: \`$SOURCE_IMAGE\`"
+            echo "- CI validation: Passed"
+            echo "- CI execution: [Run $CI_RUN_ID]($CI_RUN_URL)"
+            echo "- Required CI jobs: $CI_JOB_COUNT passed"            echo "- Source image: \`$SOURCE_IMAGE\`"
             echo "- Source digest: \`$SOURCE_DIGEST\`"
             echo ""
             echo "### Proposed release image"
