@@ -1,0 +1,178 @@
+
+name: Release Docker Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Proposed release version (e.g. v0.2.1)"
+        required: true
+        type: string
+
+      commit_sha:
+        description: "Full Git commit SHA to release"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  validate-release:
+    name: Validate Release Candidate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Verify workflow branch
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/master" ]]; then
+            echo "::error::Release validation must run from master."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate release version
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          VERSION_PATTERN='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+
+          if [[ ! "$RELEASE_VERSION" =~ $VERSION_PATTERN ]]; then
+            echo "::error::Invalid release version. Expected vMAJOR.MINOR.PATCH."
+            exit 1
+          fi
+
+          IMAGE_VERSION="${RELEASE_VERSION#v}"
+
+          echo "RELEASE_VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
+          echo "IMAGE_VERSION=$IMAGE_VERSION" >> "$GITHUB_ENV"
+
+          echo "Release version validated: $RELEASE_VERSION"
+
+      - name: Validate release commit
+        shell: bash
+        env:
+          RELEASE_COMMIT: ${{ inputs.commit_sha }}
+        run: |
+          if [[ ! "$RELEASE_COMMIT" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::A full 40-character Git commit SHA is required."
+            exit 1
+          fi
+
+          if ! git cat-file -e "${RELEASE_COMMIT}^{commit}"; then
+            echo "::error::Release commit does not exist."
+            exit 1
+          fi
+
+          if ! git merge-base --is-ancestor "$RELEASE_COMMIT" origin/master; then
+            echo "::error::Release commit is not part of master history."
+            exit 1
+          fi
+
+          echo "RELEASE_COMMIT=$RELEASE_COMMIT" >> "$GITHUB_ENV"
+
+          echo "Release commit validated: $RELEASE_COMMIT"
+
+      - name: Generate source image reference
+        shell: bash
+        run: |
+          IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
+          SOURCE_IMAGE="${IMAGE_NAME}:sha-${RELEASE_COMMIT}"
+
+          echo "IMAGE_NAME=$IMAGE_NAME" >> "$GITHUB_ENV"
+          echo "SOURCE_IMAGE=$SOURCE_IMAGE" >> "$GITHUB_ENV"
+
+          echo "Source image: $SOURCE_IMAGE"
+
+      - name: Authenticate to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io \
+            --username "$GITHUB_ACTOR" \
+            --password-stdin
+
+      - name: Verify source image exists
+        shell: bash
+        run: |
+          if ! INSPECTION=$(docker buildx imagetools inspect "$SOURCE_IMAGE"); then
+            echo "::error::Unable to retrieve the release candidate image."
+            exit 1
+          fi
+
+          printf '%s\n' "$INSPECTION"
+
+          DIGEST=$(printf '%s\n' "$INSPECTION" \
+            | awk '$1 == "Digest:" && !found {print $2; found=1}')
+
+          if [[ ! "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Unable to determine source image digest."
+            exit 1
+          fi
+
+          echo "SOURCE_DIGEST=$DIGEST" >> "$GITHUB_ENV"
+
+          echo "Source image digest: $DIGEST"
+
+      - name: Verify image source metadata
+        shell: bash
+        run: |
+          docker pull "$IMAGE_NAME@$SOURCE_DIGEST"
+
+          REVISION=$(docker image inspect "$IMAGE_NAME@$SOURCE_DIGEST" \
+            --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+
+          SOURCE=$(docker image inspect "$IMAGE_NAME@$SOURCE_DIGEST" \
+            --format '{{index .Config.Labels "org.opencontainers.image.source"}}')
+
+          if [[ "$REVISION" != "$RELEASE_COMMIT" ]]; then
+            echo "::error::Image revision does not match the release commit."
+            exit 1
+          fi
+
+          if [[ "$SOURCE" != "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" ]]; then
+            echo "::error::Image source repository does not match."
+            exit 1
+          fi
+
+          echo "Image source repository verified."
+          echo "Image source revision verified."
+
+      - name: Generate release validation summary
+        shell: bash
+        run: |
+          {
+            echo "## Release Candidate Validation"
+            echo ""
+            echo "Release candidate image validation passed."
+            echo ""
+            echo "- Proposed release: \`$RELEASE_VERSION\`"
+            echo "- Image version: \`$IMAGE_VERSION\`"
+            echo "- Source commit: \`$RELEASE_COMMIT\`"
+            echo "- Source image: \`$SOURCE_IMAGE\`"
+            echo "- Source digest: \`$SOURCE_DIGEST\`"
+            echo ""
+            echo "### Proposed release image"
+            echo "\`$IMAGE_NAME:$IMAGE_VERSION\`"
+            echo ""
+            echo "### Validated source image"
+            echo '```bash'
+            echo "docker pull $IMAGE_NAME@$SOURCE_DIGEST"
+            echo '```'
+            echo ""
+            echo "**Validation only. No release images or tags were created.**"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Log out of GHCR
+        if: always()
+        run: docker logout ghcr.io
