@@ -43,6 +43,6 @@ jobs:
     if: >-
       (github.event_name == 'push' ||
        github.event_name == 'workflow_dispatch') &&
-      github.ref == 'refs/heads/Add-GHA-pipeline-#1'
+      github.ref == 'refs/heads/master'
     uses: ./.github/workflows/integration.yml
     secrets: inherit
