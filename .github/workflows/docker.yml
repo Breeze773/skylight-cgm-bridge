@@ -1,0 +1,146 @@
+
+name: Docker Build and Publish
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-and-publish:
+    name: Build and Publish Docker Image
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    if: >-
+      (github.event_name == 'push' ||
+       github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/master'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Generate image name and tag
+        shell: bash
+        run: |
+          IMAGE_NAME="ghcr.io/${GITHUB_REPOSITORY,,}"
+          IMAGE_TAG="sha-${GITHUB_SHA}"
+
+          echo "IMAGE_NAME=${IMAGE_NAME}" >> "$GITHUB_ENV"
+          echo "IMAGE_TAG=${IMAGE_TAG}" >> "$GITHUB_ENV"
+          echo "IMAGE=${IMAGE_NAME}:${IMAGE_TAG}" >> "$GITHUB_ENV"
+
+      - name: Verify Docker availability
+        run: docker version
+
+      - name: Build Docker image
+        shell: bash
+        run: |
+          docker build \
+            --pull \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --tag "$IMAGE" \
+            .
+
+      - name: Inspect Docker image
+        shell: bash
+        run: |
+          docker image inspect "$IMAGE" \
+            --format 'OS={{.Os}} Architecture={{.Architecture}} User={{.Config.User}}'
+
+      - name: Verify non-root execution
+        shell: bash
+        run: |
+          docker run --rm \
+            --network none \
+            --entrypoint python \
+            "$IMAGE" \
+            -c "import os; assert os.getuid() != 0, 'Container must run as non-root'; print('Non-root execution verified')"
+
+      - name: Verify Python dependencies
+        shell: bash
+        run: |
+          docker run --rm \
+            --network none \
+            --entrypoint python \
+            "$IMAGE" \
+            -m pip check
+
+      - name: Verify application file allowlist
+        shell: bash
+        run: |
+          docker run --rm -i \
+            --network none \
+            --entrypoint python \
+            "$IMAGE" - <<'PY'
+          from pathlib import Path
+
+          expected = {
+              "api_clients.py",
+              "calendar_manager.py",
+              "config_loader.py",
+              "credentials.py",
+              "glucose_provider.py",
+              "healthcheck.py",
+              "observability.py",
+              "shutdown.py",
+              "main.py",
+              "requirements.txt",
+          }
+
+          actual = {
+              path.name for path in Path("/app").iterdir()
+          }
+
+          missing = expected - actual
+          unexpected = actual - expected
+
+          if missing:
+              raise AssertionError("Required application files missing")
+
+          if unexpected:
+              raise AssertionError("Unexpected application files found")
+
+          print("Application file allowlist verified")
+          print(f"Expected files: {len(expected)}")
+          print(f"Actual files: {len(actual)}")
+          PY
+
+      - name: Publish image to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io \
+            --username "$GITHUB_ACTOR" \
+            --password-stdin
+
+          trap 'docker logout ghcr.io' EXIT
+
+          docker push "$IMAGE"
+
+          docker buildx imagetools inspect "$IMAGE"
+
+      - name: Generate build summary
+        shell: bash
+        run: |
+          {
+            echo "## Docker Build and Publish"
+            echo ""
+            echo "Docker image successfully built and published."
+            echo ""
+            echo "- Image: \`$IMAGE\`"
+            echo "- Commit: \`$GITHUB_SHA\`"
+            echo "- Registry: GHCR"
+            echo ""
+            echo "### Pull command"
+            echo '```bash'
+            echo "docker pull $IMAGE"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

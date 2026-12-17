@@ -46,3 +46,15 @@ jobs:
       github.ref == 'refs/heads/master'
     uses: ./.github/workflows/integration.yml
     secrets: inherit
+
+  docker-build-publish:
+    name: Docker Build and Publish
+    needs: integration-tests
+    if: >-
+      (github.event_name == 'push' ||
+       github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/master'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/docker.yml
