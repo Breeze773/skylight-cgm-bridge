@@ -140,9 +140,16 @@ jobs:
             | "\(.name): \(.conclusion)"
           ' <<< "$JOBS"
 
-          if ! jq -e '
+                    if ! jq -e '
             def passed($count):
               (length == $count)
+              and all(.[];
+                .status == "completed"
+                and .conclusion == "success"
+              );
+
+            def passed_at_least($count):
+              (length >= $count)
               and all(.[];
                 .status == "completed"
                 and .conclusion == "success"
@@ -173,12 +180,6 @@ jobs:
             echo "::error::One or more required CI jobs are missing or unsuccessful."
             exit 1
           fi
-          def passed_at_least($count):
-            (length >= $count)
-            and all(.[];
-              .status == "completed"
-            and .conclusion == "success"
-          );
           CI_JOB_COUNT=$(jq '
             [
               .[].jobs[]
