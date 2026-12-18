@@ -13,6 +13,11 @@ on:
         description: "Full Git commit SHA to release"
         required: true
         type: string
+      promote_image:
+        description: "Publish the validated image under the release version tag"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -24,6 +29,11 @@ jobs:
     name: Validate Release Candidate
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      image_name: ${{ steps.candidate.outputs.image_name }}
+      image_version: ${{ steps.candidate.outputs.image_version }}
+      source_digest: ${{ steps.candidate.outputs.source_digest }}
+      release_commit: ${{ steps.candidate.outputs.release_commit }}
 
     steps:
       - name: Verify workflow branch
@@ -268,6 +278,15 @@ jobs:
           echo "Image source repository verified."
           echo "Image source revision verified."
 
+      - name: Export validated release candidate
+        id: candidate
+        shell: bash
+        run: |
+          echo "image_name=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "image_version=$IMAGE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "source_digest=$SOURCE_DIGEST" >> "$GITHUB_OUTPUT"
+          echo "release_commit=$RELEASE_COMMIT" >> "$GITHUB_OUTPUT"
+
       - name: Generate release validation summary
         shell: bash
         run: |
@@ -292,9 +311,211 @@ jobs:
             echo "docker pull $IMAGE_NAME@$SOURCE_DIGEST"
             echo '```'
             echo ""
-            echo "**Validation only. No release images or tags were created.**"
+            echo "**This validation job is read-only. A separate job performs image promotion when explicitly requested.**"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Log out of GHCR
         if: always()
         run: docker logout ghcr.io
+  promote-image:
+    name: Promote Docker Image
+    needs: validate-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    if: >-
+      inputs.promote_image &&
+      github.ref == 'refs/heads/master' &&
+      needs.validate-release.result == 'success'
+
+    permissions:
+      packages: write
+
+    concurrency:
+      group: release-image-${{ needs.validate-release.outputs.image_version }}
+      cancel-in-progress: false
+
+    env:
+      IMAGE_NAME: ${{ needs.validate-release.outputs.image_name }}
+      IMAGE_VERSION: ${{ needs.validate-release.outputs.image_version }}
+      SOURCE_DIGEST: ${{ needs.validate-release.outputs.source_digest }}
+      RELEASE_COMMIT: ${{ needs.validate-release.outputs.release_commit }}
+
+    steps:
+      - name: Promote validated image
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          REPOSITORY="${IMAGE_NAME#ghcr.io/}"
+          TARGET_IMAGE="${IMAGE_NAME}:${IMAGE_VERSION}"
+
+          echo "Source: $IMAGE_NAME@$SOURCE_DIGEST"
+          echo "Target: $TARGET_IMAGE"
+
+          TOKEN_RESPONSE=$(curl \
+            --silent \
+            --show-error \
+            --fail \
+            --connect-timeout 10 \
+            --max-time 30 \
+            --user "${GITHUB_ACTOR}:${GHCR_TOKEN}" \
+            --get \
+            --data-urlencode "service=ghcr.io" \
+            --data-urlencode "scope=repository:${REPOSITORY}:pull,push" \
+            "https://ghcr.io/token")
+
+          REGISTRY_TOKEN=$(printf '%s' "$TOKEN_RESPONSE" \
+            | jq -er '.token | select(type == "string" and length > 0)')
+
+          echo "::add-mask::$REGISTRY_TOKEN"
+
+          WORK_DIR=$(mktemp -d)
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          ACCEPT="application/vnd.oci.image.manifest.v1+json"
+          ACCEPT="$ACCEPT, application/vnd.oci.image.index.v1+json"
+          ACCEPT="$ACCEPT, application/vnd.docker.distribution.manifest.v2+json"
+          ACCEPT="$ACCEPT, application/vnd.docker.distribution.manifest.list.v2+json"
+
+          get_manifest() {
+            curl \
+              --silent \
+              --show-error \
+              --connect-timeout 10 \
+              --max-time 30 \
+              --output "$2" \
+              --write-out '%{http_code}|%{content_type}' \
+              --header "Authorization: Bearer $REGISTRY_TOKEN" \
+              --header "Accept: $ACCEPT" \
+              "https://ghcr.io/v2/${REPOSITORY}/manifests/${1}"
+          }
+
+          manifest_digest() {
+            echo "sha256:$(sha256sum "$1" | awk '{print $1}')"
+          }
+
+          # Retrieve the exact manifest validated by the previous job.
+          SOURCE_RESPONSE=$(get_manifest \
+            "$SOURCE_DIGEST" "$WORK_DIR/source.json")
+
+          if [[ "${SOURCE_RESPONSE%%|*}" != "200" ]]; then
+            echo "::error::Unable to retrieve validated source manifest."
+            exit 1
+          fi
+
+          MEDIA_TYPE="${SOURCE_RESPONSE#*|}"
+          MEDIA_TYPE="${MEDIA_TYPE%%;*}"
+
+          case "$MEDIA_TYPE" in
+            application/vnd.oci.image.manifest.v1+json|application/vnd.oci.image.index.v1+json|application/vnd.docker.distribution.manifest.v2+json|application/vnd.docker.distribution.manifest.list.v2+json)
+              ;;
+            *)
+              echo "::error::Unsupported source manifest media type."
+              exit 1
+              ;;
+          esac
+
+          jq -e --arg media_type "$MEDIA_TYPE" '
+            .schemaVersion == 2
+            and ((.mediaType // $media_type) == $media_type)
+          ' "$WORK_DIR/source.json" > /dev/null
+
+          if [[ "$(manifest_digest "$WORK_DIR/source.json")" != "$SOURCE_DIGEST" ]]; then
+            echo "::error::Source manifest digest does not match."
+            exit 1
+          fi
+
+          echo "Source manifest digest verified."
+
+          # Check whether the release version already exists.
+          TARGET_RESPONSE=$(get_manifest \
+            "$IMAGE_VERSION" "$WORK_DIR/target.json")
+
+          case "${TARGET_RESPONSE%%|*}" in
+            200)
+              EXISTING_DIGEST=$(manifest_digest "$WORK_DIR/target.json")
+
+              if [[ "$EXISTING_DIGEST" != "$SOURCE_DIGEST" ]]; then
+                echo "::error::Release version already exists with a different digest."
+                exit 1
+              fi
+
+              RESULT="Existing release image reused."
+              echo "$RESULT"
+              ;;
+
+            404)
+              if ! jq -e '
+                (.errors | length > 0)
+                and all(.errors[]; .code == "MANIFEST_UNKNOWN")
+              ' "$WORK_DIR/target.json" > /dev/null; then
+                echo "::error::Unexpected registry not-found response."
+                exit 1
+              fi
+
+              echo "Publishing release version tag."
+
+              PUT_STATUS=$(curl \
+                --silent \
+                --show-error \
+                --connect-timeout 10 \
+                --max-time 30 \
+                --request PUT \
+                --output "$WORK_DIR/publish-response.json" \
+                --write-out '%{http_code}' \
+                --header "Authorization: Bearer $REGISTRY_TOKEN" \
+                --header "Content-Type: $MEDIA_TYPE" \
+                --data-binary @"$WORK_DIR/source.json" \
+                "https://ghcr.io/v2/${REPOSITORY}/manifests/${IMAGE_VERSION}")
+
+              if [[ "$PUT_STATUS" != "201" ]]; then
+                echo "::error::Image promotion failed with HTTP status $PUT_STATUS."
+                exit 1
+              fi
+
+              RESULT="New release image tag created."
+              echo "$RESULT"
+              ;;
+
+            *)
+              echo "::error::Unable to verify release version availability."
+              exit 1
+              ;;
+          esac
+
+          # Independently retrieve and verify the release tag.
+          VERIFY_RESPONSE=$(get_manifest \
+            "$IMAGE_VERSION" "$WORK_DIR/verified.json")
+
+          if [[ "${VERIFY_RESPONSE%%|*}" != "200" ]]; then
+            echo "::error::Unable to retrieve promoted release image."
+            exit 1
+          fi
+
+          TARGET_DIGEST=$(manifest_digest "$WORK_DIR/verified.json")
+
+          if [[ "$TARGET_DIGEST" != "$SOURCE_DIGEST" ]]; then
+            echo "::error::Release image digest does not match source."
+            exit 1
+          fi
+
+          echo "Release image digest verified: $TARGET_DIGEST"
+
+          {
+            echo "## Docker Image Promotion"
+            echo ""
+            echo "$RESULT"
+            echo ""
+            echo "- Release image: \`$TARGET_IMAGE\`"
+            echo "- Source commit: \`$RELEASE_COMMIT\`"
+            echo "- Source digest: \`$SOURCE_DIGEST\`"
+            echo "- Release digest: \`$TARGET_DIGEST\`"
+            echo "- Digest verification: Passed"
+            echo "- Image rebuilt: No"
+            echo ""
+            echo "### Pull release image"
+            echo '```bash'
+            echo "docker pull $TARGET_IMAGE"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
