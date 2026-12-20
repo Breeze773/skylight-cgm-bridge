@@ -18,6 +18,11 @@ on:
         required: false
         default: false
         type: boolean
+      publish_release:
+        description: "Create the Git tag and publish the GitHub Release"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -34,6 +39,7 @@ jobs:
       image_version: ${{ steps.candidate.outputs.image_version }}
       source_digest: ${{ steps.candidate.outputs.source_digest }}
       release_commit: ${{ steps.candidate.outputs.release_commit }}
+      ci_run_url: ${{ steps.candidate.outputs.ci_run_url }}
 
     steps:
       - name: Verify workflow branch
@@ -43,6 +49,12 @@ jobs:
             echo "::error::Release validation must run from master."
             exit 1
           fi
+      - name: Verify publication request
+        if: ${{ inputs.publish_release && !inputs.promote_image }}
+        shell: bash
+        run: |
+          echo "::error::GitHub Release publication requires image promotion."
+          exit 1
 
       - name: Checkout repository
         uses: actions/checkout@v6
@@ -286,6 +298,7 @@ jobs:
           echo "image_version=$IMAGE_VERSION" >> "$GITHUB_OUTPUT"
           echo "source_digest=$SOURCE_DIGEST" >> "$GITHUB_OUTPUT"
           echo "release_commit=$RELEASE_COMMIT" >> "$GITHUB_OUTPUT"
+          echo "ci_run_url=$CI_RUN_URL" >> "$GITHUB_OUTPUT"
 
       - name: Generate release validation summary
         shell: bash
@@ -322,6 +335,9 @@ jobs:
     needs: validate-release
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    outputs:
+      release_digest: ${{ steps.promotion.outputs.release_digest }}
+
 
     if: >-
       inputs.promote_image &&
@@ -518,4 +534,205 @@ jobs:
             echo '```bash'
             echo "docker pull $TARGET_IMAGE"
             echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "release_digest=$TARGET_DIGEST" >> "$GITHUB_OUTPUT"
+  publish-release:
+    name: Publish GitHub Release
+    needs:
+      - validate-release
+      - promote-image
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    if: >-
+      inputs.publish_release &&
+      github.ref == 'refs/heads/master' &&
+      needs.validate-release.result == 'success' &&
+      needs.promote-image.result == 'success'
+
+    permissions:
+      contents: write
+
+    concurrency:
+      group: release-image-${{ needs.validate-release.outputs.image_version }}
+      cancel-in-progress: false
+
+    env:
+      IMAGE_NAME: ${{ needs.validate-release.outputs.image_name }}
+      IMAGE_VERSION: ${{ needs.validate-release.outputs.image_version }}
+      SOURCE_DIGEST: ${{ needs.validate-release.outputs.source_digest }}
+      RELEASE_COMMIT: ${{ needs.validate-release.outputs.release_commit }}
+      CI_RUN_URL: ${{ needs.validate-release.outputs.ci_run_url }}
+      RELEASE_DIGEST: ${{ needs.promote-image.outputs.release_digest }}
+
+    steps:
+      - name: Publish validated release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RELEASE_VERSION="v${IMAGE_VERSION}"
+          TARGET_IMAGE="${IMAGE_NAME}:${IMAGE_VERSION}"
+          TAG_REF="refs/tags/${RELEASE_VERSION}"
+
+          if [[ ! "$SOURCE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ||
+                "$SOURCE_DIGEST" != "$RELEASE_DIGEST" ||
+                -z "$CI_RUN_URL" ]]; then
+            echo "::error::Release publication prerequisites not satisfied."
+            exit 1
+          fi
+
+          echo "Release version: $RELEASE_VERSION"
+          echo "Release commit: $RELEASE_COMMIT"
+          echo "Verified digest: $RELEASE_DIGEST"
+
+          get_tags() {
+            gh api \
+              "repos/${GITHUB_REPOSITORY}/git/matching-refs/tags/${RELEASE_VERSION}" \
+              | jq -c --arg ref "$TAG_REF" \
+                '[.[] | select(.ref == $ref)]'
+          }
+
+          get_releases() {
+            gh api \
+              --method GET \
+              --paginate \
+              --slurp \
+              "repos/${GITHUB_REPOSITORY}/releases" \
+              -f per_page=100 \
+              | jq -c --arg version "$RELEASE_VERSION" \
+                '[.[][] | select(.tag_name == $version)]'
+          }
+
+          verify_tag() {
+            jq -e --arg sha "$RELEASE_COMMIT" '
+              length == 1
+              and .[0].object.type == "commit"
+              and .[0].object.sha == $sha
+            ' <<< "$1" > /dev/null
+          }
+
+          verify_release() {
+            jq -e \
+              --arg commit "- Source commit: \`$RELEASE_COMMIT\`" \
+              --arg digest "- Image digest: \`$RELEASE_DIGEST\`" \
+              --arg image "- Release image: \`$TARGET_IMAGE\`" '
+                length == 1
+                and .[0].draft == false
+                and .[0].prerelease == false
+                and (
+                  (.[0].body // "" | split("\n")) as $lines
+                  | ($lines | index($commit)) != null
+                    and ($lines | index($digest)) != null
+                    and ($lines | index($image)) != null
+                )
+              ' <<< "$1" > /dev/null
+          }
+
+          TAGS=$(get_tags)
+          RELEASES=$(get_releases)
+
+          TAG_COUNT=$(jq 'length' <<< "$TAGS")
+          RELEASE_COUNT=$(jq 'length' <<< "$RELEASES")
+
+          # Never modify an existing conflicting Git tag.
+          if [[ "$TAG_COUNT" != "0" ]]; then
+            if ! verify_tag "$TAGS"; then
+              echo "::error::Existing Git tag conflicts with validated release commit."
+              exit 1
+            fi
+
+            echo "Existing Git tag verified."
+          fi
+
+          # Never modify an existing conflicting GitHub Release.
+          if [[ "$RELEASE_COUNT" != "0" ]]; then
+            if ! verify_tag "$TAGS" || ! verify_release "$RELEASES"; then
+              echo "::error::Existing GitHub Release conflicts with validated release."
+              exit 1
+            fi
+
+            RESULT="Existing GitHub Release reused."
+            echo "$RESULT"
+
+          else
+            if [[ "$TAG_COUNT" == "0" ]]; then
+              gh api \
+                --method POST \
+                "repos/${GITHUB_REPOSITORY}/git/refs" \
+                -f ref="$TAG_REF" \
+                -f sha="$RELEASE_COMMIT" \
+                > /dev/null
+
+              echo "Git tag created."
+            fi
+
+            TAGS=$(get_tags)
+
+            if ! verify_tag "$TAGS"; then
+              echo "::error::Git tag verification failed."
+              exit 1
+            fi
+
+            WORK_DIR=$(mktemp -d)
+            trap 'rm -rf "$WORK_DIR"' EXIT
+
+            {
+              echo "## Skylight CGM Bridge $RELEASE_VERSION"
+              echo ""
+              echo "This release promotes an existing successfully tested Docker image."
+              echo ""
+              echo "### Build and validation"
+              echo ""
+              echo "- Source commit: \`$RELEASE_COMMIT\`"
+              echo "- Release image: \`$TARGET_IMAGE\`"
+              echo "- Image digest: \`$RELEASE_DIGEST\`"
+              echo "- CI execution: [Successful CI run]($CI_RUN_URL)"
+              echo ""
+              echo "### Pull the release image"
+              echo '```bash'
+              echo "docker pull $TARGET_IMAGE"
+              echo '```'
+              echo ""
+              echo "### Pull by immutable digest"
+              echo '```bash'
+              echo "docker pull $IMAGE_NAME@$RELEASE_DIGEST"
+              echo '```'
+            } > "$WORK_DIR/release-notes.md"
+
+            gh release create "$RELEASE_VERSION" \
+              --repo "$GITHUB_REPOSITORY" \
+              --verify-tag \
+              --title "Skylight CGM Bridge $RELEASE_VERSION" \
+              --notes-file "$WORK_DIR/release-notes.md"
+
+            RESULT="New GitHub Release published."
+            echo "$RESULT"
+          fi
+
+          # Verify the final Git tag and release.
+          TAGS=$(get_tags)
+          RELEASES=$(get_releases)
+
+          if ! verify_tag "$TAGS" || ! verify_release "$RELEASES"; then
+            echo "::error::Final release verification failed."
+            exit 1
+          fi
+
+          RELEASE_URL=$(jq -r '.[0].html_url' <<< "$RELEASES")
+
+          {
+            echo "## GitHub Release Publication"
+            echo ""
+            echo "$RESULT"
+            echo ""
+            echo "- Version: \`$RELEASE_VERSION\`"
+            echo "- Source commit: \`$RELEASE_COMMIT\`"
+            echo "- Image: \`$TARGET_IMAGE\`"
+            echo "- Digest: \`$RELEASE_DIGEST\`"
+            echo "- Git tag verification: Passed"
+            echo "- Release verification: Passed"
+            echo "- CI execution: [Successful CI run]($CI_RUN_URL)"
+            echo "- GitHub Release: [$RELEASE_VERSION]($RELEASE_URL)"
           } >> "$GITHUB_STEP_SUMMARY"
