@@ -359,6 +359,7 @@ jobs:
 
     steps:
       - name: Promote validated image
+        id: promotion
         shell: bash
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
