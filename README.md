@@ -478,6 +478,13 @@ The major application modules are:
 - Docker Swarm startup, configuration/secrets loading, Skylight event recovery and graceful task replacement have been demonstrated. Full worker migration, sustained live glucose/health verification, and the first unattended midnight rollover are still to be confirmed before the initial release.
 - The public repository security review and v0.1.0 release are pending. Do not publish personal configuration, credentials, identifying test data, or sensitive Git history.
 
+## Community and Contributions
+
+Questions, feedback, feature ideas and contributions are welcome!
+
+Visit our [GitHub Discussions](https://github.com/Breeze773/skylight-cgm-bridge/discussions)
+to get involved.
+
 ## Acknowledgments
 
 This project builds on:
